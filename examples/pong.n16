@@ -1,0 +1,317 @@
+; pong.n16 - Pong for N16. You are the left paddle, the CPU is the right one. First to 5 wins.
+;
+; Display: 48x48 pixels, one word per pixel at 0xF000 (value & 0xF = colour).
+; Memory-mapped I/O, reachable from the display base register R6:
+;   [R6-1] = KEYS   read:  bit0 up, bit1 down, bit2 left, bit3 right, bit4 action
+;   [R6-2] = FRAME  write: show the frame and wait for the next tick (30 per second)
+; Registers: R6 = 0xF000 display base, R5 = 0x4000 game variables, R7 = SP, R0-R4 scratch.
+; Controls: W or Up = paddle up, S or Down = paddle down, Space = new game after a win/loss.
+;
+; ---- Speed settings (change these and re-assemble) ----
+        .equ BALL_MASK, 0      ; ball moves when (frame & mask) == 0: 0 = every frame,
+                                ;   1 = every 2nd frame (default), 3 = every 4th frame
+        .equ CPU_EVERY, 1       ; the CPU paddle moves 1 row every this many frames (2 = keeps up with
+                                ;   normal shots but not with shots from the very tip of your paddle)
+        .equ UPSTEP,   -2       ; rows your paddle moves up per frame while the key is held
+        .equ DNSTEP,    2       ; rows your paddle moves down per frame
+
+        .equ IO_KEYS,  -1
+        .equ IO_FRAME, -2
+        .equ K_UP,     1
+        .equ K_DOWN,   2
+        .equ K_ACT,    16
+        .equ BX,   0            ; ball x
+        .equ BY,   1            ; ball y
+        .equ DX,   2            ; ball x velocity (+1 / -1)
+        .equ DY,   3            ; ball y velocity (-1 / 0 / +1)
+        .equ P1,   4            ; left paddle top row
+        .equ P2,   5            ; right paddle top row
+        .equ S1,   6            ; player score
+        .equ S2,   7            ; CPU score
+        .equ TICK, 8            ; frame counter (paces the ball)
+        .equ CPUC, 9            ; frame counter for the CPU paddle
+
+        BR   start              ; skip over the data below
+dytab:  .word -2, -1, -1, 0, 1, 1, 2   ; ball dy by the paddle row it hit (row 0 = top, tips are steepest)
+start:  LDI  R6, -1
+        LDI  R0, 12
+        SHL  R6, R6, R0         ; R6 = 0xF000
+        LDI  R5, 1
+        LDI  R0, 14
+        SHL  R5, R5, R0         ; R5 = 0x4000
+        LDI  R0, 0
+        ST   R0, [R5+S1]
+        ST   R0, [R5+S2]
+        ST   R0, [R5+TICK]
+        ST   R0, [R5+CPUC]
+        LDI  R0, 21
+        ST   R0, [R5+P1]
+        ST   R0, [R5+P2]
+        LDI  R2, 0
+        CALL clear              ; black screen
+        CALL serve              ; ball to the centre
+        LDI  R0, 20
+        CALL waitf              ; short pause before the first serve
+
+loop:   LD   R0, [R5+BX]        ; erase the ball at its current position
+        LD   R1, [R5+BY]
+        LDI  R2, 0
+        CALL plot
+
+        LD   R0, [R6+IO_KEYS]   ; --- player paddle (top row kept within 2..41)
+        LD   R1, [R5+P1]
+        LDI  R2, K_UP
+        AND  R2, R0, R2
+        BEQ  chk_dn
+        ADDI R1, R1, UPSTEP
+        LDI  R2, 2
+        CMP  R1, R2
+        BHS  chk_dn             ; still at row 2 or below
+        LDI  R1, 2              ; clamp at the top
+chk_dn: LDI  R2, K_DOWN
+        AND  R2, R0, R2
+        BEQ  p1_done
+        ADDI R1, R1, DNSTEP
+        LDI  R2, 41
+        CMP  R2, R1
+        BHS  p1_done            ; still at row 41 or above
+        LDI  R1, 41             ; clamp at the bottom
+p1_done:
+        ST   R1, [R5+P1]
+
+        LD   R0, [R5+CPUC]      ; --- CPU paddle: 1 row every CPU_EVERY frames, toward the ball
+        ADDI R0, R0, 1
+        ST   R0, [R5+CPUC]
+        LDI  R1, CPU_EVERY
+        CMP  R0, R1
+        BNE  cpu_done
+        LDI  R0, 0
+        ST   R0, [R5+CPUC]
+        LD   R0, [R5+BY]
+        LD   R1, [R5+P2]
+        ADDI R2, R1, 3          ; paddle centre
+        CMP  R0, R2
+        BEQ  cpu_done
+        BLT  cpu_up
+        LDI  R2, 41
+        CMP  R1, R2
+        BHS  cpu_done           ; already at the bottom
+        ADDI R1, R1, 1
+        BR   cpu_st
+cpu_up: LDI  R2, 2
+        CMP  R2, R1
+        BHS  cpu_done           ; already at the top
+        ADDI R1, R1, -1
+cpu_st: ST   R1, [R5+P2]
+cpu_done:
+
+        LDI  R0, 2              ; --- draw paddles and the centre line
+        LD   R4, [R5+P1]
+        CALL dpad
+        LDI  R0, 45
+        LD   R4, [R5+P2]
+        CALL dpad
+        CALL dline
+
+        LD   R0, [R5+TICK]      ; --- the ball only moves on some frames (BALL_MASK)
+        ADDI R0, R0, 1
+        ST   R0, [R5+TICK]
+        LDI  R1, BALL_MASK
+        AND  R0, R0, R1
+        BNE  draw_ball
+
+        LD   R1, [R5+BY]        ; move vertically, bouncing off the top and bottom walls
+        LD   R2, [R5+DY]
+        ADD  R1, R1, R2
+        LDI  R3, 2
+        CMP  R1, R3
+        BHS  wall_b
+        LDI  R3, 4              ; hit the top wall: y = 4 - y, dy = -dy
+        SUB  R1, R3, R1
+        LDI  R3, 0
+        SUB  R2, R3, R2
+wall_b: LDI  R3, 48
+        CMP  R1, R3
+        BLO  wall_ok
+        LDI  R3, 94             ; hit the bottom wall: y = 94 - y, dy = -dy
+        SUB  R1, R3, R1
+        LDI  R3, 0
+        SUB  R2, R3, R2
+wall_ok:
+        ST   R1, [R5+BY]
+        ST   R2, [R5+DY]
+
+        LD   R0, [R5+BX]        ; move horizontally, checking the paddles
+        LD   R2, [R5+DX]
+        ADD  R0, R0, R2
+        LDI  R3, 2
+        CMP  R0, R3
+        BNE  chk_r
+        LD   R1, [R5+BY]        ; ball reached the left paddle column
+        LD   R4, [R5+P1]
+        CALL hit
+        ADDI R3, R3, 0
+        BEQ  cpu_point          ; missed
+        LDI  R0, 3
+        LDI  R2, 1
+        BR   h_store
+chk_r:  LDI  R3, 45
+        CMP  R0, R3
+        BNE  h_store
+        LD   R1, [R5+BY]        ; ball reached the right paddle column
+        LD   R4, [R5+P2]
+        CALL hit
+        ADDI R3, R3, 0
+        BEQ  player_point       ; CPU missed
+        LDI  R0, 44
+        LDI  R2, -1
+h_store:
+        ST   R0, [R5+BX]
+        ST   R2, [R5+DX]
+
+draw_ball:
+        LD   R0, [R5+BX]
+        LD   R1, [R5+BY]
+        LDI  R2, 1
+        CALL plot
+present:
+        ST   R0, [R6+IO_FRAME]  ; show the frame, wait for the next tick
+        BR   loop
+
+cpu_point:                      ; the player missed
+        LD   R0, [R5+S2]
+        ADDI R0, R0, 1
+        ST   R0, [R5+S2]
+        LDI  R1, 43
+        SUB  R0, R1, R0         ; score pixel x = 43 - score
+        LDI  R1, 0
+        LDI  R2, 2              ; red
+        CALL plot
+        LD   R0, [R5+S2]
+        LDI  R1, 5
+        CMP  R0, R1
+        BEQ  lose
+        CALL serve
+        LDI  R0, 20
+        CALL waitf
+        BR   present
+
+player_point:                   ; the CPU missed
+        LD   R0, [R5+S1]
+        ADDI R0, R0, 1
+        ST   R0, [R5+S1]
+        ADDI R0, R0, 4          ; score pixel x = 4 + score
+        LDI  R1, 0
+        LDI  R2, 3              ; green
+        CALL plot
+        LD   R0, [R5+S1]
+        LDI  R1, 5
+        CMP  R0, R1
+        BEQ  win
+        CALL serve
+        LDI  R0, 20
+        CALL waitf
+        BR   present
+
+win:    LDI  R2, 3              ; whole screen green
+        BR   over
+lose:   LDI  R2, 2              ; whole screen red
+over:   CALL clear
+over_w: ST   R0, [R6+IO_FRAME]  ; keep showing the screen until Space is pressed
+        LD   R0, [R6+IO_KEYS]
+        LDI  R1, K_ACT
+        AND  R0, R0, R1
+        BEQ  over_w
+        BR   start
+
+; ---------------------------------------------------------------- subroutines
+
+; plot: set pixel (x=R0, y=R1) to colour R2. Clobbers R3.
+;       address = display base + y*48 + x, with y*48 built from adds (3y, then four doublings).
+plot:   ADD  R3, R1, R1         ; 2y
+        ADD  R3, R3, R1         ; 3y
+        ADD  R3, R3, R3         ; 6y
+        ADD  R3, R3, R3         ; 12y
+        ADD  R3, R3, R3         ; 24y
+        ADD  R3, R3, R3         ; 48y
+        ADD  R3, R3, R0         ; + x
+        ADD  R3, R3, R6         ; + display base
+        ST   R2, [R3+0]
+        RET
+
+; clear: fill the whole display with colour R2. Clobbers R0, R3, R4.
+clear:  MOV  R3, R6
+        LDI  R4, 9
+        LDI  R0, 8
+        SHL  R4, R4, R0         ; 9 << 8 = 2304 pixels
+cl_lp:  ST   R2, [R3+0]
+        ADDI R3, R3, 1
+        ADDI R4, R4, -1
+        BNE  cl_lp
+        RET
+
+; waitf: show R0 frames in a row (a pause). Clobbers R0.
+waitf:  ST   R0, [R6+IO_FRAME]
+        ADDI R0, R0, -1
+        BNE  waitf
+        RET
+
+; serve: put the ball in the centre; first serve goes to the CPU, then it alternates.
+serve:  LDI  R0, 24
+        ST   R0, [R5+BX]
+        ST   R0, [R5+BY]
+        LDI  R0, 1
+        ST   R0, [R5+DY]
+        LD   R0, [R5+S1]
+        LD   R1, [R5+S2]
+        ADD  R0, R0, R1
+        LDI  R1, 1
+        AND  R0, R0, R1         ; Z=1 when the total number of points is even
+        LDI  R0, 1              ; dx = +1 (LDI leaves the flags alone)
+        BEQ  sv_st
+        LDI  R0, -1
+sv_st:  ST   R0, [R5+DX]
+        RET
+
+; dpad: draw a paddle in column x=R0 with its top row in R4 (7 pixels tall, white).
+;       The rest of the column is cleared. Clobbers R1, R2, R3.
+dpad:   LDI  R1, 0
+dp_lp:  SUB  R2, R1, R4         ; y - top
+        ADDI R2, R2, -7         ; carry is clear when 0 <= y - top < 7
+        BLO  dp_in
+        LDI  R2, 0
+        BR   dp_dr
+dp_in:  LDI  R2, 1
+dp_dr:  CALL plot
+        ADDI R1, R1, 1
+        LDI  R3, 48
+        CMP  R1, R3
+        BNE  dp_lp
+        RET
+
+; dline: dashed centre line (x=24, every other row, grey). Clobbers R0-R3.
+dline:  LDI  R0, 24
+        LDI  R1, 2
+        LDI  R2, 8
+dl_lp:  CALL plot
+        ADDI R1, R1, 2
+        LDI  R3, 48
+        CMP  R1, R3
+        BNE  dl_lp
+        RET
+
+; hit: R1 = ball y, R4 = paddle top. On a hit, sets DY from the paddle row that was struck
+;      (table dytab: tips -> +/-2, next rows -> +/-1, centre -> 0) and returns R3 = 1.
+;      On a miss returns R3 = 0. Clobbers R2, R3.
+hit:    SUB  R3, R1, R4         ; row within the paddle
+        LDI  R2, 7
+        CMP  R3, R2
+        BHS  hit_no             ; not within 0..6
+        LDI  R2, dytab
+        ADD  R2, R2, R3
+        LD   R2, [R2+0]         ; dy for this row
+        ST   R2, [R5+DY]
+        LDI  R3, 1
+        RET
+hit_no: LDI  R3, 0
+        RET

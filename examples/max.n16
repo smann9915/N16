@@ -1,0 +1,9 @@
+; max.n16 - reads two integers, prints the larger (signed)
+        IN   R1
+        IN   R2
+        CMP  R1, R2
+        BGE  show1
+        OUT  R2
+        HLT
+show1:  OUT  R1
+        HLT

@@ -1,0 +1,12 @@
+; mul.n16 - Simple Multiplication Script: 5 * 4 by repeated addition, prints 20
+LDI  R1, 5
+LDI  R2, 4
+LDI  R3, 0
+
+loop:
+ADD  R3, R3, R1
+ADDI R2, R2, -1
+BNE  loop
+
+OUT  R3
+HLT

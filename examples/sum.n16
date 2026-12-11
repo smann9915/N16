@@ -1,0 +1,8 @@
+; sum.n16 - sum of 1..10, prints 55
+        LDI  R1, 0          ; sum
+        LDI  R2, 10         ; counter
+loop:   ADD  R1, R1, R2
+        ADDI R2, R2, -1     ; sets Z when counter hits 0
+        BNE  loop
+        OUT  R1
+        HLT
