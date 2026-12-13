@@ -1,0 +1,276 @@
+; quad.n16 - quadratic formula solver, driven by user input.
+;
+; Reads a, b, c (integers from -10 to 10, a not 0) and solves a*x^2 + b*x + c = 0:
+;     D = b*b - 4*a*c        x = (-b +/- sqrt(D)) / (2*a)
+; Roots are printed to one decimal place. N16 has no multiply, divide or square root, so this
+; program builds them: multiply by repeated addition, square root by adding up odd numbers,
+; and divide by repeated subtraction (with rounding). Digits are printed using the stack.
+; The input limit keeps 100*D inside 16 bits (D is at most 500).
+;
+; Run:  python n16asm.py examples/quad.n16 -o quad.hex
+;       python n16sim.py quad.hex          (then type: 1 -3 2)
+
+        .equ VA,   0            ; variables, as offsets from R6
+        .equ VB,   1
+        .equ VC,   2
+        .equ VD,   3            ; discriminant
+        .equ VS,   4            ; 10 * sqrt(D), rounded down
+        .equ VNB,  5            ; -10 * b
+        .equ VDEN, 6            ; 2 * a
+        .equ VX1,  7            ; roots in tenths
+        .equ VX2,  8
+
+        BR   start              ; skip over the text below
+msg_title:.word 'Q', 'u', 'a', 'd', 'r', 'a', 't', 'i'   ; text strings: one character per word, ending in 0
+          .word 'c', ' ', 's', 'o', 'l', 'v', 'e', 'r'
+          .word ':', ' ', 'a', '*', 'x', '^', '2', ' '
+          .word '+', ' ', 'b', '*', 'x', ' ', '+', ' '
+          .word 'c', ' ', '=', ' ', '0', '\n', 0
+msg_prompt:.word 'E', 'n', 't', 'e', 'r', ' ', 'a', ' '   ; 
+          .word 'b', ' ', 'c', ' ', '(', 'i', 'n', 't'
+          .word 'e', 'g', 'e', 'r', 's', ' ', '-', '1'
+          .word '0', '.', '.', '1', '0', ',', ' ', 'a'
+          .word ' ', 'n', 'o', 't', ' ', '0', ')', ':'
+          .word ' ', 0
+msg_bad:  .word 'B', 'a', 'd', ' ', 'i', 'n', 'p', 'u'   ; 
+          .word 't', ':', ' ', 'n', 'e', 'e', 'd', ' '
+          .word 'a', ',', ' ', 'b', ',', ' ', 'c', ' '
+          .word 'i', 'n', ' ', '-', '1', '0', '.', '.'
+          .word '1', '0', ' ', 'a', 'n', 'd', ' ', 'a'
+          .word ' ', 'n', 'o', 't', ' ', '0', '\n', 0
+msg_d:    .word 'D', ' ', '=', ' ', 0   ; 
+msg_none: .word 'N', 'o', ' ', 'r', 'e', 'a', 'l', ' '   ; 
+          .word 'r', 'o', 'o', 't', 's', '\n', 0
+msg_x:    .word 'x', ' ', '=', ' ', 0   ; 
+msg_x1:   .word 'x', '1', ' ', '=', ' ', 0   ; 
+msg_x2:   .word 'x', '2', ' ', '=', ' ', 0   ; 
+
+start:  LDI  R6, 1
+        LDI  R0, 14
+        SHL  R6, R6, R0         ; R6 = 0x4000, where the variables live
+        LDI  R0, msg_title
+        CALL pstr
+        LDI  R0, msg_prompt
+        CALL pstr
+        CALL readnum
+        ST   R0, [R6+VA]
+        CALL readnum
+        ST   R0, [R6+VB]
+        CALL readnum
+        ST   R0, [R6+VC]
+        LD   R0, [R6+VA]
+        ADDI R0, R0, 0
+        BEQ  bad_input          ; a must not be 0
+
+        LD   R0, [R6+VB]        ; D = b*b - 4*a*c
+        LD   R1, [R6+VB]
+        CALL mul
+        ST   R2, [R6+VD]
+        LD   R0, [R6+VA]
+        LD   R1, [R6+VC]
+        CALL mul
+        ADD  R2, R2, R2
+        ADD  R2, R2, R2         ; 4*a*c
+        LD   R0, [R6+VD]
+        SUB  R0, R0, R2
+        ST   R0, [R6+VD]
+        LDI  R0, msg_d
+        CALL pstr
+        LD   R0, [R6+VD]
+        OUT  R0                 ; prints D and a newline
+        ADDI R0, R0, 0
+        BLT  no_roots           ; D < 0: no real roots
+
+        LD   R0, [R6+VD]        ; s = floor(sqrt(100 * D)) = 10 * sqrt(D), rounded down
+        LDI  R1, 100
+        CALL mul
+        ADDI R0, R2, 0
+        CALL isqrt
+        ST   R1, [R6+VS]
+
+        LD   R0, [R6+VB]        ; -10*b and 2*a, so roots come out in tenths
+        LDI  R1, -10
+        CALL mul
+        ST   R2, [R6+VNB]
+        LD   R0, [R6+VA]
+        ADD  R0, R0, R0
+        ST   R0, [R6+VDEN]
+
+        LD   R0, [R6+VD]
+        ADDI R0, R0, 0
+        BEQ  one_root           ; D = 0: a single root
+
+        LD   R0, [R6+VNB]       ; x1 = (-10b + s) / 2a
+        LD   R1, [R6+VS]
+        ADD  R0, R0, R1
+        LD   R1, [R6+VDEN]
+        CALL rdiv
+        ST   R2, [R6+VX1]
+        LD   R0, [R6+VNB]       ; x2 = (-10b - s) / 2a
+        LD   R1, [R6+VS]
+        SUB  R0, R0, R1
+        LD   R1, [R6+VDEN]
+        CALL rdiv
+        ST   R2, [R6+VX2]
+        LDI  R0, msg_x1
+        CALL pstr
+        LD   R0, [R6+VX1]
+        CALL ptenths
+        LDI  R0, msg_x2
+        CALL pstr
+        LD   R0, [R6+VX2]
+        CALL ptenths
+        HLT
+
+one_root:
+        LD   R0, [R6+VNB]       ; x = -b / 2a
+        LD   R1, [R6+VDEN]
+        CALL rdiv
+        ST   R2, [R6+VX1]
+        LDI  R0, msg_x
+        CALL pstr
+        LD   R0, [R6+VX1]
+        CALL ptenths
+        HLT
+
+no_roots:
+        LDI  R0, msg_none
+        CALL pstr
+        HLT
+
+bad_input:
+        LDI  R0, msg_bad
+        CALL pstr
+        HLT
+
+; ---------------------------------------------------------------- subroutines
+
+; readnum: read one integer into R0; stop with a message unless it is in -10..10.
+readnum:
+        IN   R0
+        ADDI R1, R0, 10
+        LDI  R2, 21
+        CMP  R1, R2             ; (n + 10) >= 21 as an unsigned number means n is outside -10..10
+        BHS  bad_input
+        RET
+
+; mul: R2 = R0 * R1 (signed, by repeated addition or subtraction). Clobbers R3.
+mul:    LDI  R2, 0
+        ADDI R3, R1, 0
+        BEQ  mu_done            ; y = 0
+        BLT  mu_neg
+mu_pos: ADD  R2, R2, R0         ; y > 0: add x, y times
+        ADDI R3, R3, -1
+        BNE  mu_pos
+        RET
+mu_neg: SUB  R2, R2, R0         ; y < 0: subtract x, |y| times
+        ADDI R3, R3, 1
+        BNE  mu_neg
+mu_done:
+        RET
+
+; isqrt: R1 = floor(sqrt(R0)) for an unsigned R0. Adds up 1 + 3 + 5 + ... (the squares).
+;        Clobbers R2, R3.
+isqrt:  LDI  R1, 0              ; s
+        LDI  R2, 0              ; s*s
+        LDI  R3, 1              ; next odd number, 2s + 1
+is_lp:  ADD  R2, R2, R3         ; (s+1)^2
+        CMP  R0, R2
+        BLO  is_done            ; (s+1)^2 > n, so s is the answer
+        ADDI R1, R1, 1
+        ADDI R3, R3, 2
+        BR   is_lp
+is_done:
+        RET
+
+; divmod: R2 = R0 / R1 and R3 = R0 mod R1, for unsigned R0 and R1 > 0 (repeated subtraction).
+;         Clobbers R0.
+divmod: LDI  R2, 0
+dv_lp:  CMP  R0, R1
+        BLO  dv_done
+        SUB  R0, R0, R1
+        ADDI R2, R2, 1
+        BR   dv_lp
+dv_done:
+        ADDI R3, R0, 0
+        RET
+
+; rdiv: R2 = R0 / R1 rounded to the nearest whole number, for signed R0 and R1 (R1 not 0).
+;       Clobbers R0, R3, R4, R5.
+rdiv:   LDI  R4, 0              ; R4 = 1 when the result is negative
+        ADDI R0, R0, 0
+        BGE  rd_n_ok
+        LDI  R5, 0
+        SUB  R0, R5, R0         ; make the numerator positive
+        LDI  R5, 1
+        XOR  R4, R4, R5
+rd_n_ok:
+        ADDI R1, R1, 0
+        BGE  rd_d_ok
+        LDI  R5, 0
+        SUB  R1, R5, R1         ; make the denominator positive
+        LDI  R5, 1
+        XOR  R4, R4, R5
+rd_d_ok:
+        CALL divmod
+        ADD  R3, R3, R3         ; 2 * remainder
+        CMP  R3, R1
+        BLO  rd_nr              ; below half: round down
+        ADDI R2, R2, 1          ; half or more: round up
+rd_nr:  ADDI R4, R4, 0
+        BEQ  rd_done
+        LDI  R5, 0
+        SUB  R2, R5, R2         ; negative result
+rd_done:
+        RET
+
+; pstr: print the zero-terminated text at address R0. Clobbers R0, R1.
+pstr:   LD   R1, [R0+0]
+        ADDI R1, R1, 0
+        BEQ  ps_done
+        OUTC R1
+        ADDI R0, R0, 1
+        BR   pstr
+ps_done:
+        RET
+
+; pnum: print the non-negative number R0 in decimal. Digits come out last first, so they are
+;       pushed on the stack and popped back in order. Clobbers R0-R4.
+pnum:   LDI  R4, 0              ; digits pushed so far
+pn_lp:  LDI  R1, 10
+        CALL divmod             ; R2 = R0 / 10, R3 = R0 mod 10
+        LDI  R1, '0'
+        ADD  R3, R3, R1         ; digit character
+        PUSH R3
+        ADDI R4, R4, 1
+        ADDI R0, R2, 0
+        BNE  pn_lp
+pn_pr:  POP  R1
+        OUTC R1
+        ADDI R4, R4, -1
+        BNE  pn_pr
+        RET
+
+; ptenths: print R0 (a signed number of tenths) as a decimal such as -1.5, then a newline.
+;          Clobbers R0-R4.
+ptenths:
+        ADDI R0, R0, 0
+        BGE  pt_pos
+        LDI  R1, '-'
+        OUTC R1
+        LDI  R1, 0
+        SUB  R0, R1, R0         ; magnitude
+pt_pos: LDI  R1, 10
+        CALL divmod             ; R2 = whole part, R3 = tenths digit
+        PUSH R3
+        ADDI R0, R2, 0
+        CALL pnum
+        LDI  R1, '.'
+        OUTC R1
+        POP  R3
+        LDI  R1, '0'
+        ADD  R3, R3, R1
+        OUTC R3
+        LDI  R1, '\n'
+        OUTC R1
+        RET

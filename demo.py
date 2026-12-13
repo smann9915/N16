@@ -22,7 +22,7 @@ def sh(work, script, *args, stdin=""):
 
 
 with tempfile.TemporaryDirectory() as work:
-    for name in ("sum", "max", "mul", "pong"):
+    for name in ("sum", "max", "mul", "pong", "quad"):
         shutil.copy(os.path.join(HERE, "examples", name + ".n16"), work)
 
     print("== 1. Assemble and run the three Module 1 examples ==\n")
@@ -56,3 +56,10 @@ with tempfile.TemporaryDirectory() as work:
     print("   (python n16display.py pong.hex opens the real window with keyboard input)\n")
     sh(work, "n16asm.py", "pong.n16")
     sh(work, "n16display.py", "pong.hex", "--snapshot", "60")
+
+    print("== 6. Quadratic solver: the user types a, b, c and the program solves a*x^2 + b*x + c = 0 ==\n")
+    sh(work, "n16asm.py", "quad.n16")
+    sh(work, "n16sim.py", "quad.hex", stdin="1 -3 2")     # two roots
+    sh(work, "n16sim.py", "quad.hex", stdin="1 0 -2")     # irrational roots
+    sh(work, "n16sim.py", "quad.hex", stdin="1 2 5")      # no real roots
+    sh(work, "n16sim.py", "quad.hex", stdin="0 1 1")      # invalid: a must not be 0

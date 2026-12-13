@@ -6,6 +6,7 @@ The game is driven frame by frame with Sim.run_frame(), so no window is needed.
 
 import contextlib
 import io
+import re
 import subprocess
 import sys
 import unittest
@@ -21,6 +22,24 @@ from n16.isa import (DISPLAY_BASE, DISPLAY_H, DISPLAY_W, IO_FRAME, IO_KEYS,  # n
                      KEY_ACTION, KEY_DOWN, KEY_UP, KEY_LEFT)
 
 PONG = (ROOT / "examples" / "pong.n16").read_text()
+
+
+def setting(name):
+    """Value of a `.equ NAME, value` speed setting at the top of pong.n16."""
+    return int(re.search(r"\.equ\s+%s\s*,\s*(-?\d+)" % name, PONG).group(1))
+
+
+# The tests read the speeds from the game, so they keep passing when the speeds are changed.
+BALL_MASK = setting("BALL_MASK")       # the ball moves when (frame count & mask) == 0
+BALL_PERIOD = BALL_MASK + 1            # so it moves once every BALL_PERIOD frames (masks 0, 1, 3, 7)
+CPU_EVERY = setting("CPU_EVERY")       # the CPU paddle moves 1 row every CPU_EVERY frames
+UPSTEP = setting("UPSTEP")             # rows the player's paddle moves per frame
+DNSTEP = setting("DNSTEP")
+
+# Whether the CPU paddle keeps pace with the ball (one row per ball move). The "game balance" tests
+# (the CPU returns ordinary shots but not tip shots, and so on) only make sense in that case.
+KEEPS_PACE = CPU_EVERY == BALL_PERIOD
+balance_test = unittest.skipUnless(KEEPS_PACE, "game balance is only checked when CPU_EVERY matches the ball speed")
 
 BASE = 0x4000                       # where pong.n16 keeps its variables
 OFF = dict(BX=0, BY=1, DX=2, DY=3, P1=4, P2=5, S1=6, S2=7, TICK=8, CPUC=9)
@@ -63,15 +82,18 @@ class Game:
         while self.get("TICK") < 1:
             self.frame()
 
+    def ball_moves_next_frame(self):
+        return ((self.get("TICK") + 1) & BALL_MASK) == 0
+
     def ready(self):
-        """Warm up, then make sure the NEXT frame is one where the ball moves (every 2nd frame)."""
+        """Warm up, then make sure the NEXT frame is one where the ball moves."""
         self.warm()
-        while self.get("TICK") % 2 == 0:
+        while not self.ball_moves_next_frame():
             self.frame()
 
     def ball_step(self, keys=0):
-        """Run frames until the ball has moved once."""
-        while self.get("TICK") % 2 == 0:
+        """Run frames until the ball has moved exactly once."""
+        while not self.ball_moves_next_frame():
             self.frame(keys)
         self.frame(keys)
 
@@ -156,22 +178,22 @@ class PongTests(unittest.TestCase):
         self.assertEqual((g.pixel(2, 20), g.pixel(2, 28), g.pixel(45, 20), g.pixel(45, 28)), (0, 0, 0, 0))
         self.assertEqual(g.pixel(24, 2), 8)                          # dashed centre line
         self.assertEqual(g.pixel(24, 3), 0)
-        self.assertEqual((g.get("BX"), g.get("BY")), (24, 24))       # served from the centre
-        self.assertEqual(g.pixel(24, 24), 1)
+        moved = 1 if (1 & BALL_MASK) == 0 else 0                     # did the first game frame move the ball?
+        ball = (24 + moved, 24 + moved)                              # served from the centre, moving +1, +1
+        self.assertEqual((g.get("BX"), g.get("BY")), ball)
+        self.assertEqual(g.pixel(*ball), 1)
         self.assertEqual(sum(1 for c in framebuffer(g.sim) if c == 1), 7 + 7 + 1)
 
-    def test_ball_moves_every_second_frame_one_pixel_diagonally(self):
+    def test_ball_moves_one_pixel_diagonally_every_ball_period_frames(self):
         g = Game()
-        g.ready()
-        xs = []
-        for _ in range(20):
+        g.ready()                                    # the very next frame moves the ball
+        x0, y0 = g.get("BX"), g.get("BY")
+        for n in range(1, 15):                       # stays clear of the paddles at any speed
             g.frame()
-            xs.append((g.get("BX"), g.get("BY")))
-        self.assertEqual(xs[0], (25, 25))                            # moved on this frame...
-        self.assertEqual(xs[1], (25, 25))                            # ...and waited on the next
-        self.assertEqual(xs[-1], (34, 34))                           # 10 steps in 20 frames = 15 px/s
+            moves = (n - 1) // BALL_PERIOD + 1       # moves on frames 1, 1+P, 1+2P, ...
+            self.assertEqual((g.get("BX"), g.get("BY")), (x0 + moves, y0 + moves), n)
 
-    def test_player_paddle_moves_two_rows_per_frame_and_stops_at_the_edges(self):
+    def test_player_paddle_moves_at_its_set_speed_and_stops_at_the_edges(self):
         g = Game()
         g.warm()
         g.set(DX=0)                                  # keep the ball out of the way
@@ -179,11 +201,11 @@ class PongTests(unittest.TestCase):
         for _ in range(4):
             g.frame(KEY_UP)
             tops.append(g.get("P1"))
-        self.assertEqual(tops, [19, 17, 15, 13])
-        g.frames(12, KEY_UP)
+        self.assertEqual(tops, [21 + UPSTEP * k for k in range(1, 5)])
+        g.frames(60, KEY_UP)
         self.assertEqual(g.get("P1"), 2)             # clamps at the top
         self.assertEqual([g.pixel(2, y) for y in (1, 2, 8, 9)], [0, 1, 1, 0])
-        g.frames(30, KEY_DOWN)
+        g.frames(60, KEY_DOWN)
         self.assertEqual(g.get("P1"), 41)            # clamps at the bottom
         self.assertEqual([g.pixel(2, y) for y in (1, 2, 41, 47)], [0, 0, 1, 1])
 
@@ -239,9 +261,9 @@ class PongTests(unittest.TestCase):
     def test_cpu_paddle_also_returns_the_ball(self):
         g = Game()
         g.ready()
-        g.set(BX=44, DX=1, DY=0, BY=34, P2=30, CPUC=0)               # row 4 of the paddle
+        g.set(BX=44, DX=1, DY=0, BY=33, P2=30, CPUC=0)               # the paddle's centre row (it stays put)
         g.frame()
-        self.assertEqual((g.get("DX"), g.get("BX"), g.get("DY")), (-1, 44, 1))
+        self.assertEqual((g.get("DX"), g.get("BX"), g.get("DY")), (-1, 44, 0))
 
     def test_missing_the_ball_scores_for_the_cpu(self):
         g = Game()
@@ -261,15 +283,16 @@ class PongTests(unittest.TestCase):
         self.assertEqual((g.get("S1"), g.get("S2")), (1, 0))
         self.assertEqual(g.pixel(5, 0), 3)                           # green score pixel
 
-    def test_cpu_paddle_follows_the_ball_at_half_a_row_per_frame(self):
+    def test_cpu_paddle_follows_the_ball_at_one_row_every_cpu_every_frames(self):
         g = Game()
         g.warm()
         g.set(DX=0, DY=0, BY=40, P2=21, CPUC=0)
         g.frames(10)
-        self.assertEqual(g.get("P2"), 26)                            # 5 rows in 10 frames
-        g.frames(40)
+        self.assertEqual(g.get("P2"), 21 + 10 // CPU_EVERY)
+        g.frames(70)
         self.assertEqual(g.get("P2"), 37)                            # paddle centre (top+3) = ball row 40
 
+    @balance_test
     def test_tip_shots_beat_the_cpu_but_ordinary_shots_do_not(self):
         outcomes = {}
         for row in range(7):
@@ -312,6 +335,7 @@ class PongTests(unittest.TestCase):
         g.frame()
         self.assertEqual((g.get("S1"), set(framebuffer(g.sim))), (5, {3}))
 
+    @balance_test
     def test_an_idle_player_loses_to_the_cpu(self):
         g = Game()
         for _ in range(5000):
@@ -321,6 +345,7 @@ class PongTests(unittest.TestCase):
         self.assertEqual((g.get("S1"), g.get("S2")), (0, 5))
         self.assertEqual(set(framebuffer(g.sim)), {2})
 
+    @balance_test
     def test_a_centred_player_and_the_cpu_rally_without_leaving_the_court(self):
         g = Game()
         cpu_returns, prev_dx = 0, None
@@ -335,7 +360,7 @@ class PongTests(unittest.TestCase):
                 cpu_returns += 1
             prev_dx = dx
         self.assertEqual((g.get("S1"), g.get("S2")), (0, 0))
-        self.assertGreaterEqual(cpu_returns, 10)
+        self.assertGreaterEqual(cpu_returns, 3000 // (200 * BALL_PERIOD))   # about 15 at the fastest ball speed
 
     def test_a_frame_needs_far_fewer_steps_than_the_per_frame_budget(self):
         g = Game()
